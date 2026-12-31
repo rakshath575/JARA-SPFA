@@ -1,0 +1,1238 @@
+--- a/crates/alloc/src/buffer_pool.rs
++++ b/crates/alloc/src/buffer_pool.rs
+@@ -117,6 +117,7 @@
+ 	}
+ 
+ 	fn reclaim(&self, n_chunks: usize, block: Vec<AlignedChunk>) {
++		if n_chunks >= (1<<20)/BUFFER_ALIGN {return;}
+ 		self.free_list
+ 			.lock()
+ 			.expect("free list mutex poisoned")
+@@ -238,7 +239,8 @@
+ 		// `BUFFER_ALIGN`), so reconstructing that `Vec` restores the original owner and frees
+ 		// with the correct layout.
+ 		let block = unsafe { Vec::<AlignedChunk>::from_raw_parts(ptr, 0, n_chunks) };
+-		self.pool.reclaim(n_chunks, block);
++		if elem_cap*mem::size_of::<T>() >= (128usize<<20) && std::env::var_os("RELEASE_BIG").is_some(){return;}
++self.pool.reclaim(n_chunks, block);
+ 	}
+ }
+ 
+--- a/crates/circuits/src/ecdsa/scalar_mul.rs
++++ b/crates/circuits/src/ecdsa/scalar_mul.rs
+@@ -173,7 +173,7 @@
+ 		let multiple = if x == 2 {
+ 			curve.double(b, point)
+ 		} else {
+-			curve.add_incomplete(b, &table[x - 1], point)
++			curve.add(b, &table[x - 1], point)
+ 		};
+ 		table.push(multiple);
+ 	}
+@@ -245,7 +245,7 @@
+ 
+ 			let selected =
+ 				Secp256k1Affine::from_wires(&multi_wire_multiplex(b, &table_refs[point_idx], sel));
+-			acc = curve.add_incomplete(b, &acc, &selected);
++			acc = curve.add(b, &acc, &selected);
+ 		}
+ 	}
+ 
+--- a/crates/examples/src/lib.rs
++++ b/crates/examples/src/lib.rs
+@@ -7,9 +7,6 @@
+ //! turns that into a runnable binary and [`snapshot`] records the circuit's statistics so a change
+ //! in size shows up as a diff.
+ 
+-pub mod circuits;
+-pub mod cli;
+-pub mod snapshot;
+ 
+ use anyhow::Result;
+ use binius_core::constraint_system::{ConstraintSystem, ValueVec};
+@@ -25,7 +22,6 @@
+ 	zk_config::ZKVerifier,
+ };
+ use clap::ValueEnum;
+-pub use cli::Cli;
+ use digest::Output;
+ use tracing::level_filters::LevelFilter;
+ use tracing_forest::ForestLayer;
+@@ -118,6 +114,20 @@
+ 	let verifier = ZKVerifier::<H>::setup(cs, log_inv_rate)?;
+ 	let prover = ZKProver::setup(&verifier)?;
+ 	Ok((verifier, prover))
++}
++
++/// Consume the verifier after setup.
++pub fn setup_owned<H>(
++	cs: ConstraintSystem,
++	log_inv_rate: usize,
++) -> Result<ZKProver<OptimalPackedB128, H>>
++where
++	H: ParallelHashSuite + Clone,
++	Output<H::LeafHash>: SerializeBytes + DeserializeBytes,
++{
++	let _setup_guard = tracing::info_span!("ZK setup", log_inv_rate).entered();
++	let verifier = ZKVerifier::<H>::setup(cs, log_inv_rate)?;
++	Ok(ZKProver::setup_owned(verifier)?)
+ }
+ 
+ /// Set up only the verifier (no prover) for the given constraint system using `H` as the Merkle
+--- a/crates/frontend/src/artifact/circuit.rs
++++ b/crates/frontend/src/artifact/circuit.rs
+@@ -51,6 +51,7 @@
+ }
+ 
+ impl Circuit {
++	pub fn take_cs(self) -> ConstraintSystem {self.constraint_system}
+ 	/// Creates a new circuit with the given shared data and wire mapping. Only used during building
+ 	/// by the circuit builder.
+ 	#[allow(clippy::too_many_arguments)]
+--- a/crates/iop/src/basefold/channel.rs
++++ b/crates/iop/src/basefold/channel.rs
+@@ -165,7 +165,8 @@
+ 		} = self;
+ 
+ 		if !relations.is_empty() {
+-			verify_batch_zk_basefold(
++			eprintln!("opening_start");
++            verify_batch_zk_basefold(
+ 				&mut channel,
+ 				layouts,
+ 				fri_params,
+--- a/crates/iop/src/merkle_channel.rs
++++ b/crates/iop/src/merkle_channel.rs
+@@ -131,7 +131,8 @@
+ 	}
+ 
+ 	fn sample(&mut self) -> F {
+-		IPVerifierChannel::sample(self.transcript.borrow_mut())
++		eprintln!("offset {}",self.transcript.borrow_mut().opt_remaining());
++        IPVerifierChannel::sample(self.transcript.borrow_mut())
+ 	}
+ 
+ 	fn observe_one(&mut self, val: F) -> F {
+--- a/crates/iop-prover/src/basefold/channel.rs
++++ b/crates/iop-prover/src/basefold/channel.rs
+@@ -164,7 +164,7 @@
+ 
+ 	/// Encodes and commits the next round oracle, the one at index `committed_oracles.len()`.
+ 	fn commit_round_oracle(&mut self, mut message: FieldBuffer<P, A::Vec<P>>) {
+-		let index = self.committed_oracles.len();
++		eprintln!("T {} Encode",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());let index = self.committed_oracles.len();
+ 		let layout = &self.layouts[index];
+ 
+ 		// A ZK round fills its pad with uniform elements and is committed reversed, which puts the
+@@ -203,12 +203,12 @@
+ 		};
+ 
+ 		// Commit the codeword over the Merkle channel, with one interleaved coset per leaf.
+-		let merkle_scope = tracing::debug_span!("Merkle commit").entered();
++		eprintln!("T {} Merkle",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());let merkle_scope = tracing::debug_span!("Merkle commit").entered();
+ 		let leaf_size = 1 << self.fri_params.input_oracles()[index].log_batch_size();
+ 		let commitment = self
+ 			.channel
+ 			.send_merkle_commitment(codeword.as_view(), leaf_size);
+-		drop(merkle_scope);
++		eprintln!("T {} CommitEnd",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());drop(merkle_scope);
+ 
+ 		self.committed_oracles.push(CommittedOracleData {
+ 			mask,
+@@ -228,6 +228,8 @@
+ 	///
+ 	/// [`BaseFoldVerifierChannel::finish`]: binius_iop::basefold::channel::BaseFoldVerifierChannel::finish
+ 	pub fn finish(self) {
++		eprintln!("T {} BaseFold",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
++
+ 		let n_remaining = self.schedule.specs().len() - self.n_sent;
+ 		assert!(n_remaining == 0, "finish called but {n_remaining} oracle specs remaining",);
+ 
+@@ -578,7 +580,7 @@
+ 			buffer.log_len()
+ 		);
+ 
+-		let index = self.committed_oracles.len();
++		eprintln!("T {} Encode",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());let index = self.committed_oracles.len();
+ 		let layout = &self.layouts[index];
+ 		let oracle = BaseFoldOracle {
+ 			round: index,
+--- a/crates/ip-prover/src/prodcheck/mod.rs
++++ b/crates/ip-prover/src/prodcheck/mod.rs
+@@ -78,6 +78,34 @@
+ 
+ 		let mut layers = Vec::with_capacity(k + 1);
+ 		layers.push(witness);
++// For the 64-column variable-base tree only, keep every layer in its original order.
++if k==6 && std::env::var_os("FUSE").is_some() && layers[0].as_ref().len()>=256 {
++    for _ in 0..3 {
++        let prev=layers.last().unwrap();
++        let log=prev.log_len();
++        let x=prev.as_ref();
++        let m=x.len()/4;
++        assert_eq!(4*m,x.len());
++        let mut a=alloc.alloc::<P>(2*m);
++        let mut b=alloc.alloc::<P>(m);
++        let (left,right)=a.spare_capacity_mut()[..2*m].split_at_mut(m);
++        let out=&mut b.spare_capacity_mut()[..m];
++        (left.par_iter_mut(),right.par_iter_mut(),out.par_iter_mut()).into_par_iter()
++         .with_min_len(1024).enumerate().for_each(|(i,(l,r,z))|{
++            let u=x[i]*x[i+2*m];let v=x[i+m]*x[i+3*m];
++            l.write(u);r.write(v);z.write(u*v);
++         });
++        // SAFETY: three exact m-length slices. Each index writes its three slots
++        // before the parallel join returns. No length change on unwind.
++        unsafe { a.set_len(2*m);b.set_len(m); }
++        layers.push(FieldBuffer::new(log-1,a));
++        layers.push(FieldBuffer::new(log-2,b));
++    }
++    let products=layers.pop().unwrap();
++    return (Self {layers,alloc},products);
++}
++
++
+ 
+ 		for _ in 0..k {
+ 			let prev_layer = layers.last().expect("layers is non-empty");
+@@ -127,6 +155,11 @@
+ 		(Self { layers, alloc }, products)
+ 	}
+ 
++
++    /// Resume the original reduction on a single regenerated layer.
++    pub fn next_wide(alloc:&'a A, layer:FieldVec<P,A>)->Self{
++        Self{layers:vec![layer],alloc}
++    }
+ 	/// Returns the number of remaining layers to prove.
+ 	pub const fn n_layers(&self) -> usize {
+ 		self.layers.len()
+--- a/crates/prover/src/protocols/intmul/prove.rs
++++ b/crates/prover/src/protocols/intmul/prove.rs
+@@ -145,7 +145,6 @@
+ 			a_prodcheck,
+ 			a_root,
+ 			b_exponents,
+-			b_leaves,
+ 			b_prodcheck,
+ 			b_root,
+ 			c_lo_exponents,
+@@ -161,7 +160,16 @@
+ 		// it serves as the MLE root that opens the protocol.
+ 		let n_vars = b_root.log_len();
+ 
+-		let initial_eval_point = self.channel.sample_many(n_vars);
++		{
++ let t=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
++ eprintln!("T {} RootEval",t);
++ if let (Ok(io),Ok(stat))=(std::fs::read_to_string("/proc/self/io"),std::fs::read_to_string("/proc/self/stat")){
++ let fields:Vec<_>=stat.split_whitespace().collect();
++ let b:Vec<_>=io.lines().filter(|x|x.starts_with("read_bytes:")||x.starts_with("write_bytes:")).map(|x|x.split_whitespace().last().unwrap()).collect();
++ if fields.len()>23 && b.len()==2 {eprintln!("D {} RootEval {} {} {} {} {}",t,b[0],b[1],fields[9],fields[11],fields[23]);}
++ }
++}
++let initial_eval_point = self.channel.sample_many(n_vars);
+ 
+ 		// `b_root` is not needed after this, so fold it in place rather than allocating a copy.
+ 		let exp_eval = tracing::debug_span!("Evaluate exponent root")
+@@ -169,21 +177,48 @@
+ 
+ 		self.channel.send_one(exp_eval);
+ 
+-		// Phase 1: Prodcheck reduction on b_leaves
++		{
++ let t=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
++ eprintln!("T {} ProductCheck",t);
++ if let (Ok(io),Ok(stat))=(std::fs::read_to_string("/proc/self/io"),std::fs::read_to_string("/proc/self/stat")){
++ let fields:Vec<_>=stat.split_whitespace().collect();
++ let b:Vec<_>=io.lines().filter(|x|x.starts_with("read_bytes:")||x.starts_with("write_bytes:")).map(|x|x.split_whitespace().last().unwrap()).collect();
++ if fields.len()>23 && b.len()==2 {eprintln!("D {} ProductCheck {} {} {} {} {}",t,b[0],b[1],fields[9],fields[11],fields[23]);}
++ }
++}
++// Phase 1: Prodcheck reduction on b_leaves
+ 		let Phase1Output {
+ 			eval_point: phase1_eval_point,
+ 			b_leaves_evals,
+-		} = self.phase1(&initial_eval_point, b_prodcheck, b_leaves.as_view(), exp_eval);
++		} = self.phase1(&initial_eval_point, b_prodcheck, a_root.as_view(), b_exponents, exp_eval);
+ 
+ 		// Phase 2
+-		let Phase2Output {
++		{
++ let t=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
++ eprintln!("T {} Twist",t);
++ if let (Ok(io),Ok(stat))=(std::fs::read_to_string("/proc/self/io"),std::fs::read_to_string("/proc/self/stat")){
++ let fields:Vec<_>=stat.split_whitespace().collect();
++ let b:Vec<_>=io.lines().filter(|x|x.starts_with("read_bytes:")||x.starts_with("write_bytes:")).map(|x|x.split_whitespace().last().unwrap()).collect();
++ if fields.len()>23 && b.len()==2 {eprintln!("D {} Twist {} {} {} {} {}",t,b[0],b[1],fields[9],fields[11],fields[23]);}
++ }
++}
++let Phase2Output {
+ 			twisted_eval_points,
+ 			twisted_evals,
+ 		} = tracing::debug_span!("IntMul phase2 (Frobenius twist)")
+ 			.in_scope(|| frobenius_twist(Word::LOG_BITS, &phase1_eval_point, &b_leaves_evals));
+ 
+ 		// Phase 3
+-		let Phase3Output {
++		{
++ let t=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
++ eprintln!("T {} Selector",t);
++ if let (Ok(io),Ok(stat))=(std::fs::read_to_string("/proc/self/io"),std::fs::read_to_string("/proc/self/stat")){
++ let fields:Vec<_>=stat.split_whitespace().collect();
++ let b:Vec<_>=io.lines().filter(|x|x.starts_with("read_bytes:")||x.starts_with("write_bytes:")).map(|x|x.split_whitespace().last().unwrap()).collect();
++ if fields.len()>23 && b.len()==2 {eprintln!("D {} Selector {} {} {} {} {}",t,b[0],b[1],fields[9],fields[11],fields[23]);}
++ }
++}
++let Phase3Output {
+ 			eval_point: phase3_eval_point,
+ 			r_ib,
+ 			b_recomb,
+@@ -201,7 +236,16 @@
+ 		);
+ 
+ 		// Phase 4
+-		let phase_4_output = self.phase4(
++		{
++ let t=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
++ eprintln!("T {} LimbCheck",t);
++ if let (Ok(io),Ok(stat))=(std::fs::read_to_string("/proc/self/io"),std::fs::read_to_string("/proc/self/stat")){
++ let fields:Vec<_>=stat.split_whitespace().collect();
++ let b:Vec<_>=io.lines().filter(|x|x.starts_with("read_bytes:")||x.starts_with("write_bytes:")).map(|x|x.split_whitespace().last().unwrap()).collect();
++ if fields.len()>23 && b.len()==2 {eprintln!("D {} LimbCheck {} {} {} {} {}",t,b[0],b[1],fields[9],fields[11],fields[23]);}
++ }
++}
++let phase_4_output = self.phase4(
+ 			&phase3_eval_point,
+ 			(gpow_a_eval, a_prodcheck),
+ 			(gpow_c_lo_eval, c_lo_prodcheck),
+@@ -211,7 +255,16 @@
+ 		);
+ 
+ 		// Phase 5
+-		self.phase5(
++		{
++ let t=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
++ eprintln!("T {} Lookup",t);
++ if let (Ok(io),Ok(stat))=(std::fs::read_to_string("/proc/self/io"),std::fs::read_to_string("/proc/self/stat")){
++ let fields:Vec<_>=stat.split_whitespace().collect();
++ let b:Vec<_>=io.lines().filter(|x|x.starts_with("read_bytes:")||x.starts_with("write_bytes:")).map(|x|x.split_whitespace().last().unwrap()).collect();
++ if fields.len()>23 && b.len()==2 {eprintln!("D {} Lookup {} {} {} {} {}",t,b[0],b[1],fields[9],fields[11],fields[23]);}
++ }
++}
++self.phase5(
+ 			&phase_4_output,
+ 			b_exponents,
+ 			&phase3_eval_point,
+@@ -432,7 +485,8 @@
+ 		&mut self,
+ 		eval_point: &[F],
+ 		b_prover: ProdcheckProver<'alloc, A, P>,
+-		b_leaves: FieldSlice<'_, P>,
++		bases: FieldSlice<'_, P>,
++        exponents: &[Word],
+ 		b_root_eval: F,
+ 	) -> Phase1Output<F> {
+ 		let n_vars = eval_point.len();
+@@ -444,22 +498,82 @@
+ 		};
+ 
+ 		// Run prodcheck - reduces to claim on concatenated b_leaves
+-		let MultilinearEvalClaim {
+-			eval: _,
+-			point: reduced_point,
+-		} = tracing::debug_span!("Variable-base product check")
+-			.in_scope(|| b_prover.prove(claim, self.channel));
+-
+-		// Split output point: first n are x-point, last k are z-challenges
++		let short=b_prover.n_layers()==4;
++        let mut current=b_prover.prove(claim,self.channel);
++        if short {
++            for h in [5usize,6] {
++                if h==5 {{
++ let t=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
++ eprintln!("T {} Make32",t);
++ if let (Ok(io),Ok(stat))=(std::fs::read_to_string("/proc/self/io"),std::fs::read_to_string("/proc/self/stat")){
++ let fields:Vec<_>=stat.split_whitespace().collect();
++ let b:Vec<_>=io.lines().filter(|x|x.starts_with("read_bytes:")||x.starts_with("write_bytes:")).map(|x|x.split_whitespace().last().unwrap()).collect();
++ if fields.len()>23 && b.len()==2 {eprintln!("D {} Make32 {} {} {} {} {}",t,b[0],b[1],fields[9],fields[11],fields[23]);}
++ }
++}
++}else{{
++ let t=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
++ eprintln!("T {} Make64",t);
++ if let (Ok(io),Ok(stat))=(std::fs::read_to_string("/proc/self/io"),std::fs::read_to_string("/proc/self/stat")){
++ let fields:Vec<_>=stat.split_whitespace().collect();
++ let b:Vec<_>=io.lines().filter(|x|x.starts_with("read_bytes:")||x.starts_with("write_bytes:")).map(|x|x.split_whitespace().last().unwrap()).collect();
++ if fields.len()>23 && b.len()==2 {eprintln!("D {} Make64 {} {} {} {} {}",t,b[0],b[1],fields[9],fields[11],fields[23]);}
++ }
++}
++}
++                let layer=super::witness::replay_layer(self.alloc,bases,exponents,h);
++                if h==5 {{
++ let t=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
++ eprintln!("T {} Check32",t);
++ if let (Ok(io),Ok(stat))=(std::fs::read_to_string("/proc/self/io"),std::fs::read_to_string("/proc/self/stat")){
++ let fields:Vec<_>=stat.split_whitespace().collect();
++ let b:Vec<_>=io.lines().filter(|x|x.starts_with("read_bytes:")||x.starts_with("write_bytes:")).map(|x|x.split_whitespace().last().unwrap()).collect();
++ if fields.len()>23 && b.len()==2 {eprintln!("D {} Check32 {} {} {} {} {}",t,b[0],b[1],fields[9],fields[11],fields[23]);}
++ }
++}
++}else{{
++ let t=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
++ eprintln!("T {} Check64",t);
++ if let (Ok(io),Ok(stat))=(std::fs::read_to_string("/proc/self/io"),std::fs::read_to_string("/proc/self/stat")){
++ let fields:Vec<_>=stat.split_whitespace().collect();
++ let b:Vec<_>=io.lines().filter(|x|x.starts_with("read_bytes:")||x.starts_with("write_bytes:")).map(|x|x.split_whitespace().last().unwrap()).collect();
++ if fields.len()>23 && b.len()==2 {eprintln!("D {} Check64 {} {} {} {} {}",t,b[0],b[1],fields[9],fields[11],fields[23]);}
++ }
++}
++}
++                assert_eq!(layer.log_len(),current.point.len()+1);
++                current=ProdcheckProver::next_wide(self.alloc,layer).prove(current,self.channel);
++            }
++        }
++        let reduced_point=current.point;
++        // Split output point: first n are x-point, last k are z-challenges
+ 		let (x_point, _z_suffix) = reduced_point.split_at(n_vars);
+ 
+ 		// Compute leaf evaluations at x_point
+ 		let leaf_guard = tracing::debug_span!("Compute base layer partial evals").entered();
+-		let x_tensor = eq_ind_partial_eval(x_point);
+-		let b_leaves_evals = b_leaves
+-			.par_chunks(n_vars)
+-			.map(|b_leaf| inner_product_buffers(&b_leaf, &x_tensor))
+-			.collect::<Vec<_>>();
++        eprintln!("T {} IntMul-recompute",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
++        {
++ let t=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
++ eprintln!("T {} LeafEval",t);
++ if let (Ok(io),Ok(stat))=(std::fs::read_to_string("/proc/self/io"),std::fs::read_to_string("/proc/self/stat")){
++ let fields:Vec<_>=stat.split_whitespace().collect();
++ let b:Vec<_>=io.lines().filter(|x|x.starts_with("read_bytes:")||x.starts_with("write_bytes:")).map(|x|x.split_whitespace().last().unwrap()).collect();
++ if fields.len()>23 && b.len()==2 {eprintln!("D {} LeafEval {} {} {} {} {}",t,b[0],b[1],fields[9],fields[11],fields[23]);}
++ }
++}
++let x_tensor = eq_ind_partial_eval::<P>(x_point);
++        let log = n_vars.min(14);
++        let mut b_leaves_evals = vec![F::ZERO;Word::BITS];
++        for (idx,(base,weight)) in bases.chunks(log).zip(x_tensor.chunks(log)).enumerate() {
++            let start = idx << log;
++            let end = (start + (1 << log)).min(exponents.len());
++            let input = &exponents[start.min(end)..end];
++            let block = super::witness::compute_b_leaves(self.alloc,base,input);
++            for (dst,leaf) in b_leaves_evals.iter_mut().zip(block.chunks(log)) {
++                *dst += inner_product_buffers(&leaf,&weight);
++            }
++        }
++        eprintln!("T {} IntMul-rest",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+ 		drop(leaf_guard);
+ 
+ 		// Write leaf evaluations to channel
+--- a/crates/prover/src/protocols/intmul/witness.rs
++++ b/crates/prover/src/protocols/intmul/witness.rs
+@@ -61,9 +61,6 @@
+ 	/// The exponents for `b` (needed for phase 5).
+ 	#[getset(skip)]
+ 	pub b_exponents: &'a [Word],
+-	/// Concatenated b leaves for prodcheck: [L_0, L_1, ..., L_{2^k-1}].
+-	/// Has log_len = n_vars + Word::LOG_BITS.
+-	pub b_leaves: FieldVec<P, A>,
+ 	/// The prover for the prodcheck reduction on b_leaves.
+ 	pub b_prodcheck: ProdcheckProver<'alloc, A, P>,
+ 	/// The root of the b tree (product of all leaves element-wise).
+@@ -102,7 +99,6 @@
+ 			a_prodcheck: self.a_prodcheck.clone(),
+ 			a_root: self.a_root.clone(),
+ 			b_exponents: self.b_exponents,
+-			b_leaves: self.b_leaves.clone(),
+ 			b_prodcheck: self.b_prodcheck.clone(),
+ 			b_root: self.b_root.clone(),
+ 			c_lo_exponents: self.c_lo_exponents,
+@@ -155,7 +151,17 @@
+ 		// limb columns read tables 0..N_LIMBS; the `c_hi` limb columns (base
+ 		// G^{2^{Word::BITS}}) read tables N_LIMBS..2·N_LIMBS. Table 0 is the shared logup*
+ 		// table.
+-		let power_table_scope = tracing::debug_span!("Build power tables").entered();
++		{
++ let t=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
++ eprintln!("T {} ioTables",t);
++ if let (Ok(io),Ok(stat))=(std::fs::read_to_string("/proc/self/io"),std::fs::read_to_string("/proc/self/stat")){
++ let fields:Vec<_>=stat.split_whitespace().collect();
++ let b:Vec<_>=io.lines().filter(|x|x.starts_with("read_bytes:")||x.starts_with("write_bytes:")).map(|x|x.split_whitespace().last().unwrap()).collect();
++ if fields.len()>23 && b.len()==2 {eprintln!("D {} ioTables {} {} {} {} {}",t,b[0],b[1],fields[9],fields[11],fields[23]);}
++ }
++}
++eprintln!("T {} Tables",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
++let power_table_scope = tracing::debug_span!("Build power tables").entered();
+ 		let g = F::MULTIPLICATIVE_GENERATOR;
+ 		let bases = iterate(g, |g| g.square())
+ 			.step_by(LIMB_BITS)
+@@ -175,7 +181,17 @@
+ 
+ 		// Build the per-limb leaf layers and their prodcheck provers. Each prover's products
+ 		// layer is the corresponding tree root.
+-		let fixed_base_tree_scope =
++		{
++ let t=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
++ eprintln!("T {} ioFixedTrees",t);
++ if let (Ok(io),Ok(stat))=(std::fs::read_to_string("/proc/self/io"),std::fs::read_to_string("/proc/self/stat")){
++ let fields:Vec<_>=stat.split_whitespace().collect();
++ let b:Vec<_>=io.lines().filter(|x|x.starts_with("read_bytes:")||x.starts_with("write_bytes:")).map(|x|x.split_whitespace().last().unwrap()).collect();
++ if fields.len()>23 && b.len()==2 {eprintln!("D {} ioFixedTrees {} {} {} {} {}",t,b[0],b[1],fields[9],fields[11],fields[23]);}
++ }
++}
++eprintln!("T {} FixedTrees",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
++let fixed_base_tree_scope =
+ 			tracing::debug_span!("Compute fixed-base prodcheck layers").entered();
+ 		let a_leaves = limb_leaves::<A, F, P>(alloc, &tables[..N_LIMBS], a);
+ 		let (a_prodcheck, a_root) = ProdcheckProver::new(LOG_N_LIMBS, alloc, a_leaves);
+@@ -188,24 +204,42 @@
+ 		drop(fixed_base_tree_scope);
+ 
+ 		// Compute b_leaves as concatenated leaves for prodcheck; the variable base is the `a` root.
+-		let variable_base_tree_scope =
++		{
++ let t=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
++ eprintln!("T {} ioVariableTree",t);
++ if let (Ok(io),Ok(stat))=(std::fs::read_to_string("/proc/self/io"),std::fs::read_to_string("/proc/self/stat")){
++ let fields:Vec<_>=stat.split_whitespace().collect();
++ let b:Vec<_>=io.lines().filter(|x|x.starts_with("read_bytes:")||x.starts_with("write_bytes:")).map(|x|x.split_whitespace().last().unwrap()).collect();
++ if fields.len()>23 && b.len()==2 {eprintln!("D {} ioVariableTree {} {} {} {} {}",t,b[0],b[1],fields[9],fields[11],fields[23]);}
++ }
++}
++eprintln!("T {} VariableTree",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
++let variable_base_tree_scope =
+ 			tracing::debug_span!("Compute variable-base prodcheck layers").entered();
+-		let b_leaves = compute_b_leaves(alloc, a_root.as_view(), b);
+-		// The prodcheck prover folds its leaf layer in place, and phase 1 reads the leaves again
+-		// afterwards, so the prover gets a clone.
+-		let (b_prodcheck, b_root) = ProdcheckProver::new(
+-			Word::LOG_BITS,
+-			alloc,
+-			FieldBuffer::from_view_in(alloc, b_leaves.as_view()),
+-		);
+-		drop(variable_base_tree_scope);
++		let (b_prodcheck,b_root)=if std::env::var_os("STREAM").is_some(){
++       let layer=replay_layer(alloc,a_root.as_view(),b,4);
++       ProdcheckProver::new(4,alloc,layer)
++    }else{
++       let leaves=compute_b_leaves(alloc,a_root.as_view(),b);
++       ProdcheckProver::new(Word::LOG_BITS,alloc,leaves)
++    };
++    {
++ let t=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
++ eprintln!("T {} ioTreesDone",t);
++ if let (Ok(io),Ok(stat))=(std::fs::read_to_string("/proc/self/io"),std::fs::read_to_string("/proc/self/stat")){
++ let fields:Vec<_>=stat.split_whitespace().collect();
++ let b:Vec<_>=io.lines().filter(|x|x.starts_with("read_bytes:")||x.starts_with("write_bytes:")).map(|x|x.split_whitespace().last().unwrap()).collect();
++ if fields.len()>23 && b.len()==2 {eprintln!("D {} ioTreesDone {} {} {} {} {}",t,b[0],b[1],fields[9],fields[11],fields[23]);}
++ }
++}
++eprintln!("T {} TreesDone",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
++drop(variable_base_tree_scope);
+ 
+ 		Ok(Self {
+ 			a_exponents: a,
+ 			a_prodcheck,
+ 			a_root,
+ 			b_exponents: b,
+-			b_leaves,
+ 			b_prodcheck,
+ 			b_root,
+ 			c_lo_exponents: c_lo,
+@@ -408,6 +442,7 @@
+ 	let n_packed = bases.as_ref().len();
+ 	let height = Word::BITS;
+ 	let total = n_packed * height;
++ let shortcut=std::env::var_os("PAD_ID").is_some();
+ 
+ 	let mut out_vec = alloc.alloc::<P>(total);
+ 
+@@ -430,8 +465,11 @@
+ 				let start = (packed_index * P::WIDTH).min(exponents.len());
+ 				let exp_chunk = &exponents[start..(start + P::WIDTH).min(exponents.len())];
+ 
+-				// Keep base as packed element for efficient squaring
+-				let mut packed_base = *packed_base;
++				if shortcut && exp_chunk.is_empty() {
++                    for z in 0..height { col[z].write(ones); }
++                    return;
++                }
++                let mut packed_base = *packed_base;
+ 
+ 				for z in 0..height {
+ 					// Branchless select, per lane, of `base` when bit `z` of the lane's exponent is
+@@ -606,3 +644,43 @@
+ 		}
+ 	}
+ }
++
++// Column t of the h-bit layer combines exactly the leaves with z mod 2^h = t.
++pub(super) fn replay_layer<A,F,P>(alloc:&A,bases:FieldSlice<'_,P>,exponents:&[Word],h:usize)->FieldVec<P,A>
++where A:Allocator,F:Field,P:PackedField<Scalar=F>{
++    assert!((4..=6).contains(&h) && bases.log_len()>=P::LOG_WIDTH);
++    let width=1usize<<h;
++    let n=bases.as_ref().len();
++    let total=width*n;
++    let mut data=alloc.alloc::<P>(total);
++    {
++        let spare=&mut data.spare_capacity_mut()[..total];
++        let mut target=StridedArray2DViewMut::without_stride(spare,width,n).expect("layer shape");
++        let one=P::broadcast(F::ONE);
++        (target.par_iter_cols(),bases.as_ref()).into_par_iter().enumerate()
++        .for_each(|(i,(mut col,&base))|{
++            let start=(i*P::WIDTH).min(exponents.len());
++            let e=&exponents[start..(start+P::WIDTH).min(exponents.len())];
++            if e.is_empty(){
++                for t in 0..width{col[t].write(one);}
++                return;
++            }
++            let mut pow=base;
++            let mut acc=[one;32];
++            for z in 0..64 {
++                let mask=P::make_mask(e.iter().map(|&x|x.extract_bit(z)));
++                let leaf=one+(pow-one).select(&mask);
++                let t=z&(width-1);
++                if h==6 {col[t].write(leaf);}
++                else if z<width {acc[t]=leaf;}
++                else if z>=64-width {col[t].write(acc[t]*leaf);}
++                else {acc[t]=acc[t]*leaf;}
++                pow=pow.square();
++            }
++        });
++    }
++    // SAFETY: exactly n disjoint packed columns, width initialized entries per column.
++    // Last width iterations write each slot, or the padding branch fills all slots.
++    unsafe{data.set_len(total);}
++    FieldBuffer::new(bases.log_len()+h,data)
++}
+--- a/crates/prover/src/protocols/shift/key_collection/builder.rs
++++ b/crates/prover/src/protocols/shift/key_collection/builder.rs
+@@ -620,6 +620,90 @@
+ /// - `inout`: the split point between the public and hidden segments.
+ #[instrument(skip_all, name = "build_key_collection")]
+ pub(super) fn build_key_collection(cs: &ConstraintSystem, inout: InoutSegment) -> KeyCollection {
++
++    if let Ok(count)=std::env::var("ROWS_V3"){
++        if matches!(inout,InoutSegment::Public) && cs.n_inout==29814*count.parse::<usize>().unwrap(){
++            return row_keys(cs,count.parse().unwrap());
++        }
++    }
++    ordinary_keys(cs,inout)
++}
++// The only caller enabling this path is the tiled joint circuit.
++fn row_keys(cs:&ConstraintSystem,n:usize)->KeyCollection {
++    assert!((1..=67).contains(&n));
++    let per=|x:usize|{assert_eq!(x%n,0);x/n};
++    let row=ConstraintSystem{
++        constants:cs.constants.clone(), n_inout:per(cs.n_inout),n_private:per(cs.n_private),
++        zero_constraints:cs.zero_constraints[..per(cs.zero_constraints.len())].to_vec(),
++        and_constraints:cs.and_constraints[..per(cs.and_constraints.len())].to_vec(),
++        imul_constraints:cs.imul_constraints[..per(cs.imul_constraints.len())].to_vec(),
++        bmul_constraints:cs.bmul_constraints[..per(cs.bmul_constraints.len())].to_vec(),
++    };
++    assert_eq!((row.n_inout,row.imul_constraints.len()),(29814,24247));
++    let strides=[row.zero_constraints.len(),row.and_constraints.len(),row.imul_constraints.len(),row.bmul_constraints.len()];
++    let one=ordinary_keys(&row, InoutSegment::Public);
++    let idx=|a:ConstraintIndex,i:usize| {
++        let t=match a.operand_index {0=>0,1..=3=>1,4..=7=>2,8..=13=>3,_=>unreachable!()};
++        ConstraintIndex{operand_index:a.operand_index,constraint_index:u32::try_from(a.constraint_index as usize + i*strides[t]).unwrap()}
++    };
++    let expand=|src:KeySegment,c:usize| {
++        let w=src.key_ranges.len()-c;
++        let k=if c==0{0}else{src.key_ranges[c-1].end as usize};
++        let r=if k==0{0}else{src.keys[k-1].range.end as usize};
++        let nk=src.keys.len()-k;
++        let nr=src.constraint_indices.len()-r;
++        assert!(n*src.constraint_indices.len()<u32::MAX as usize && k+n*nk<u32::MAX as usize);
++        let mut prefix=Vec::with_capacity(r*n);
++        for key in &src.keys[..k] {
++            let mut list=&src.constraint_indices[key.range.start as usize..key.range.end as usize];
++            while !list.is_empty(){
++                let m=list.partition_point(|x| x.operand_index==list[0].operand_index);
++                for i in 0..n {prefix.extend(list[..m].iter().map(|a|idx(*a,i)));}
++                list=&list[m..];
++            }
++        }
++        assert_eq!(prefix.len(),r*n);
++        let constraint_indices=(0..n*src.constraint_indices.len()).into_par_iter().map(|j|{
++            if j<r*n{prefix[j]}else{let z=j-r*n;idx(src.constraint_indices[r+z%nr],z/nr)}
++        }).collect::<Vec<_>>();
++        drop(prefix);
++        let keys=(0..k+n*nk).into_par_iter().map(|j|{
++            if j<k{
++                let mut a=src.keys[j].clone();
++                a.range=a.range.start*n as u32..a.range.end*n as u32;a
++            }else{
++                let mut a=src.keys[k+(j-k)%nk].clone();
++                let d=(r*(n-1)+(j-k)/nk*nr) as u32;
++                a.range=a.range.start+d..a.range.end+d;a
++            }
++        }).collect::<Vec<_>>();
++        let key_ranges=(0..c+n*w).into_par_iter().map(|j|{
++            if j<c {src.key_ranges[j].clone()} else {
++                let d=((j-c)/w*nk) as u32;
++                let a=&src.key_ranges[c+(j-c)%w];
++                a.start+d..a.end+d
++            }
++        }).collect::<Vec<_>>();
++        KeySegment{keys,key_ranges,constraint_indices,dense_shift_enc:src.dense_shift_enc}
++    };
++    let result=KeyCollection{public:expand(one.public,row.n_const()),hidden:expand(one.hidden,0)};
++    if std::env::var_os("COMPARE_KEYS").is_some(){
++        let old=ordinary_keys(cs,InoutSegment::Public);
++        for (x,y) in [(&result.public,&old.public),(&result.hidden,&old.hidden)]{
++            assert_eq!(x.key_ranges,y.key_ranges);
++            assert_eq!(format!("{:?}",x.dense_shift_enc),format!("{:?}",y.dense_shift_enc));
++            assert_eq!(x.keys.len(),y.keys.len());
++            assert_eq!(x.constraint_indices.len(),y.constraint_indices.len());
++            for (a,b) in x.keys.iter().zip(&y.keys){assert_eq!(a.dense_shift_idx,b.dense_shift_idx);assert_eq!(a.range,b.range);}
++            for (a,b) in x.constraint_indices.iter().zip(&y.constraint_indices){assert_eq!(a.operand_index,b.operand_index);assert_eq!(a.constraint_index,b.constraint_index);}
++        }
++        eprintln!("MATCH all shift references");
++    }
++    result
++}
++
++fn ordinary_keys(cs:&ConstraintSystem,inout:InoutSegment)->KeyCollection {
++
+ 	let n_public_words = cs.n_public_words(inout);
+ 	let (offsets, public_codes, hidden_codes) = count_references(cs, n_public_words);
+ 	let refs = scatter_references(cs, &offsets);
+--- a/crates/prover/src/prove.rs
++++ b/crates/prover/src/prove.rs
+@@ -50,7 +50,7 @@
+ /// Most users should use [`Prover`] instead, which wraps this with a BaseFold compiler.
+ #[derive(Debug)]
+ pub struct IOPProver {
+-	constraint_system: ConstraintSystem,
++	pub(crate) verifier: IOPVerifier,
+ 	n_witness_elems: usize,
+ 	key_collection: KeyCollection,
+ }
+@@ -59,9 +59,9 @@
+ 	/// Constructs an IOP prover from an IOP verifier and pre-computed keys.
+ 	pub fn new(iop_verifier: IOPVerifier, key_collection: KeyCollection) -> Self {
+ 		let n_witness_elems = iop_verifier.n_witness_elems();
+-		let constraint_system = iop_verifier.into_constraint_system();
++
+ 		Self {
+-			constraint_system,
++			verifier: iop_verifier,
+ 			n_witness_elems,
+ 			key_collection,
+ 		}
+@@ -69,7 +69,7 @@
+ 
+ 	/// Returns the constraint system.
+ 	pub const fn constraint_system(&self) -> &ConstraintSystem {
+-		&self.constraint_system
++		self.verifier.constraint_system()
+ 	}
+ 
+ 	/// Returns a reference to the KeyCollection.
+@@ -94,8 +94,9 @@
+ 		P: PackedField<Scalar = B128>,
+ 		Channel: IOPProverChannel<P, A> + WordIPProverChannel<B128, Word = Word>,
+ 	{
+-		let cs = &self.constraint_system;
+-
++		let cs = self.constraint_system();
++
++		eprintln!("T {} Setup",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+ 		// [phase] Setup - initialization and constraint system setup
+ 		//
+ 		// Only the non-public words are committed as the trace oracle; the public segment is a
+@@ -113,6 +114,7 @@
+ 		// the constraint system, so only the per-instance values are observed.
+ 		channel.observe_words(witness.inout());
+ 
++		eprintln!("T {} Witness",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+ 		// [phase] Witness Commit - witness generation and commitment
+ 		let witness_commit_guard = tracing::info_span!("Commit witness").entered();
+ 
+@@ -121,6 +123,7 @@
+ 
+ 		drop(witness_commit_guard);
+ 
++		eprintln!("T {} IntMul",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+ 		// [phase] IntMul Reduction - multiplication constraint reduction
+ 		//
+ 		// Skipped entirely (no transcript messages) when the constraint system has no IMUL
+@@ -134,17 +137,45 @@
+ 				n_constraints = cs.imul_constraints.len()
+ 			)
+ 			.entered();
+-			let mul_columns = tracing::debug_span!("Assemble columns")
+-				.in_scope(|| build_operation_columns(&cs.imul_constraints, witness, alloc));
+-
+-			let [a, b, lo, hi] = &mul_columns;
++			{
++ let t=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
++ eprintln!("T {} Operands",t);
++ if let (Ok(io),Ok(stat))=(std::fs::read_to_string("/proc/self/io"),std::fs::read_to_string("/proc/self/stat")){
++ let fields:Vec<_>=stat.split_whitespace().collect();
++ let b:Vec<_>=io.lines().filter(|x|x.starts_with("read_bytes:")||x.starts_with("write_bytes:")).map(|x|x.split_whitespace().last().unwrap()).collect();
++ if fields.len()>23 && b.len()==2 {eprintln!("D {} Operands {} {} {} {} {}",t,b[0],b[1],fields[9],fields[11],fields[23]);}
++ }
++}
++let mul_columns=if std::env::var_os("PLAN").is_some(){
++       row_columns(cs,witness,alloc,std::env::var("ROWS_V3").unwrap().parse().unwrap())
++    }else{build_operation_columns(&cs.imul_constraints,witness,alloc)};
++    {
++ let t=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
++ eprintln!("T {} Prepared",t);
++ if let (Ok(io),Ok(stat))=(std::fs::read_to_string("/proc/self/io"),std::fs::read_to_string("/proc/self/stat")){
++ let fields:Vec<_>=stat.split_whitespace().collect();
++ let b:Vec<_>=io.lines().filter(|x|x.starts_with("read_bytes:")||x.starts_with("write_bytes:")).map(|x|x.split_whitespace().last().unwrap()).collect();
++ if fields.len()>23 && b.len()==2 {eprintln!("D {} Prepared {} {} {} {} {}",t,b[0],b[1],fields[9],fields[11],fields[23]);}
++ }
++}
++let [a, b, lo, hi] = &mul_columns;
+ 			let intmul_output = intmul::prove::<_, _, P, _>([a, b, lo, hi], &mut *channel, alloc)?;
+-			drop(intmul_guard);
++			{
++ let t=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
++ eprintln!("T {} FinishedInt",t);
++ if let (Ok(io),Ok(stat))=(std::fs::read_to_string("/proc/self/io"),std::fs::read_to_string("/proc/self/stat")){
++ let fields:Vec<_>=stat.split_whitespace().collect();
++ let b:Vec<_>=io.lines().filter(|x|x.starts_with("read_bytes:")||x.starts_with("write_bytes:")).map(|x|x.split_whitespace().last().unwrap()).collect();
++ if fields.len()>23 && b.len()==2 {eprintln!("D {} FinishedInt {} {} {} {} {}",t,b[0],b[1],fields[9],fields[11],fields[23]);}
++ }
++}
++drop(intmul_guard);
+ 			Some((mul_columns, intmul_output))
+ 		} else {
+ 			None
+ 		};
+ 
++		eprintln!("T {} BinMul",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+ 		// [phase] BinMul Reduction - GHASH-field multiplication constraint reduction
+ 		//
+ 		// Runs immediately after the IntMul reduction and before BitAnd, matching the verifier so
+@@ -172,6 +203,7 @@
+ 			None
+ 		};
+ 
++		eprintln!("T {} BitAnd",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+ 		// [phase] BitAnd Reduction - AND constraint reduction
+ 		//
+ 		// Its sumcheck carries the multiplications' per-bit operand claims, IntMul first.
+@@ -202,6 +234,7 @@
+ 		};
+ 		drop(bitand_guard);
+ 
++		eprintln!("T {} Zero",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+ 		// [phase] Zero Reduction - linear constraint reduction
+ 		//
+ 		// Every operation is claimed at one constraint point: the BitAnd sumcheck's point, extended
+@@ -213,6 +246,7 @@
+ 		// `shift::check_eval` does.
+ 		let subspace = BinarySubspace::<B8>::with_dim(Word::LOG_BITS).isomorphic();
+ 
++		eprintln!("T {} Shift",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+ 		// [phase] Shift Reduction - shift operations
+ 		let shift_guard = tracing::info_span!(
+ 			"[phase] Shift Reduction",
+@@ -252,6 +286,7 @@
+ 		channel.send_public_claim(wiring_eval);
+ 
+ 		// [phase] Ring-Switching + PCS Opening
++		eprintln!("T {} PCS",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+ 		let pcs_guard = tracing::info_span!(
+ 			"[phase] PCS Opening",
+ 			phase = "pcs_opening",
+@@ -703,3 +738,57 @@
+ 		}
+ 	}
+ }
++
++// Reuse the row structure. Only fixed operands may be evaluated once.
++fn row_columns<A:Allocator>(cs:&ConstraintSystem,witness:&ValueVec,alloc:&A,n:usize)->[A::Vec<Word>;4]{
++    use binius_core::constraint_system::{WordSource,ValueSegment,ValueIndex};
++    struct Row<'a>{values:&'a ValueVec,i:u32,d:u32}
++    impl WordSource for Row<'_>{
++        #[inline] fn word(&self,ix:ValueIndex)->Word{
++            let stride=match ix.segment(){
++                ValueSegment::Constant=>0,ValueSegment::Private=>self.d,
++                ValueSegment::InOut=>29814,ValueSegment::Scratch=>panic!("scratch")};
++            self.values[ValueIndex::new(ix.segment(),ix.index()+self.i*stride)]
++        }
++    }
++    assert!((1..=67).contains(&n));
++    let count=24247;let step=cs.n_private/n;
++    assert_eq!((cs.n_inout,cs.n_private,cs.imul_constraints.len()),(29814*n,step*n,count*n));
++    let first=&cs.imul_constraints[..count];
++    let template:Vec<_>=first.iter().map(|c|std::array::from_fn::<_,4,_>(|j|{
++        let op=&c.0[j];
++        op.iter().all(|t|matches!(t.value_index.segment(),ValueSegment::Constant))
++          .then(||witness.eval_operand(op))
++    })).collect();
++    let m=count*n;
++    let mut out:[A::Vec<Word>;4]=std::array::from_fn(|_|alloc.alloc::<Word>(m));
++    let [a,b,l,h]=&mut out;
++    (a.spare_capacity_mut()[..m].par_iter_mut(),b.spare_capacity_mut()[..m].par_iter_mut(),
++     l.spare_capacity_mut()[..m].par_iter_mut(),h.spare_capacity_mut()[..m].par_iter_mut())
++    .into_par_iter().enumerate().for_each(|(r,(x,y,z,w))|{
++        let src=Row{values:witness,d:step as u32,i:(r/count) as u32};
++        let j=r%count;
++        for (t,dst) in [x,y,z,w].into_iter().enumerate(){
++            let value=template[j][t].unwrap_or_else(||first[j].0[t].iter().fold(Word::ZERO,|s,term|s^term.eval(&src)));
++            dst.write(value);
++        }
++    });
++    // SAFETY: all four slices have length m. Parallel join writes every slot exactly once.
++    for v in &mut out{unsafe{v.set_len(m)};}
++    if std::env::var_os("DIFF").is_some(){
++        let original:[A::Vec<Word>;4]=build_operation_columns(&cs.imul_constraints,witness,alloc);
++        for j in 0..4 {assert_eq!(&out[j][..],&original[j][..]);}
++        eprintln!("MATCH all operand words {m}");
++        let mut seen=std::collections::HashSet::new();
++        let mut pairs=std::collections::HashSet::new();
++        let mut const_count=[0;4];
++        for (c,t) in first.iter().zip(template.iter()){
++            for i in 0..4 {const_count[i]+=usize::from(t[i].is_some());}
++            let sig:Vec<_>=c.0.iter().map(|x|format!("{:?}",x)).collect();
++            let mut factors=sig[..2].to_vec();factors.sort();
++            pairs.insert(factors);seen.insert(sig);
++        }
++        eprintln!("inventory constants {:?} distinct {} unordered_inputs {}",const_count,seen.len(),pairs.len());
++    }
++    out
++}
+--- a/crates/prover/src/zk_config.rs
++++ b/crates/prover/src/zk_config.rs
+@@ -19,7 +19,7 @@
+ use binius_spartan_prover::wrapper::{ReplayChannel, ZKWrappedProverChannel};
+ use binius_transcript::{ProverTranscript, fiat_shamir::Challenger};
+ use binius_utils::{DeserializeBytes, SerializeBytes, serialization::SerializationError};
+-use binius_verifier::{IOPVerifier, zk_config::ZKVerifier};
++use binius_verifier::zk_config::ZKVerifier;
+ use bytes::{Buf, BufMut};
+ use digest::Output;
+ use rand::CryptoRng;
+@@ -38,7 +38,6 @@
+ 	H: ParallelHashSuite,
+ {
+ 	inner_iop_prover: IOPProver,
+-	inner_iop_verifier: IOPVerifier,
+ 	outer_iop_prover: binius_spartan_prover::IOPProver<B128>,
+ 	/// Shared with the verifier via an `Arc`, not owned outright.
+ 	/// Setup skips deep-cloning the layout, and each `prove` shares it with a reference-count
+@@ -80,7 +79,7 @@
+ 	) -> Result<Self, Error> {
+ 		// Build the inner IOPProver.
+ 		let inner_iop_verifier = zk_verifier.inner_iop_verifier().clone();
+-		let inner_iop_prover = IOPProver::new(inner_iop_verifier.clone(), key_collection);
++		let inner_iop_prover = IOPProver::new(inner_iop_verifier, key_collection);
+ 
+ 		// Reuse the padded outer constraint system and layout the verifier already built.
+ 		//
+@@ -107,7 +106,53 @@
+ 
+ 		Ok(Self {
+ 			inner_iop_prover,
+-			inner_iop_verifier,
++			outer_iop_prover,
++			outer_layout,
++			basefold_compiler,
++			pool: BufferPool::new(),
++			_hash_marker: PhantomData,
++		})
++	}
++
++	/// Consuming setup for a one-shot proof.
++    pub fn setup_owned(zk_verifier: ZKVerifier<H>) -> Result<Self, Error> {
++		eprintln!("T {} ShiftKeys",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
++let key_collection = {
++			let _guard = tracing::debug_span!("Build key collection").entered();
++			KeyCollection::build(
++				zk_verifier.inner_iop_verifier().constraint_system(),
++				InoutSegment::Public,
++			)
++		};
++		// Reuse the padded outer constraint system and layout the verifier already built.
++		//
++		// Invariant: the verifier builds, pads, and lays out the wrapper circuit once.
++		// - It keeps that result for its own verification.
++		// - The prover's outer circuit is identical to it.
++		// - Reusing the result skips a redundant rebuild.
++		//
++		// The layout is shared via `Arc`, so the prover and verifier hold one allocation, not two.
++		eprintln!("T {} Outer",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
++let outer_cs = zk_verifier.outer_iop_verifier().constraint_system().clone();
++		let outer_layout = zk_verifier.outer_layout_arc();
++		let outer_iop_prover = binius_spartan_prover::IOPProver::new(outer_cs);
++
++		// Build the BaseFold prover compiler from the verifier compiler.
++		let log_domain_size = zk_verifier.basefold_compiler().max_log_domain_size();
++		eprintln!("T {} Domain",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
++let domain_context = {
++			let _guard = tracing::debug_span!("Precompute NTT domain").entered();
++			GaoMateerPreExpanded::generate(log_domain_size)
++		};
++		let log_num_shares = binius_utils::rayon::current_num_threads().ilog2() as usize;
++		let ntt = NeighborsLastMultiThread::new(domain_context, log_num_shares);
++		let basefold_compiler =
++			BaseFoldProverCompiler::from_verifier_compiler(zk_verifier.basefold_compiler(), ntt);
++
++		eprintln!("T {} Inner",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
++let inner_iop_prover = IOPProver::new(zk_verifier.into_inner_for_proving(),key_collection);
++        Ok(Self {
++			inner_iop_prover,
+ 			outer_iop_prover,
+ 			outer_layout,
+ 			basefold_compiler,
+@@ -152,7 +197,7 @@
+ 			&alloc,
+ 			&mut rng,
+ 			{
+-				let inner_iop_verifier = &self.inner_iop_verifier;
++				let inner_iop_verifier = &self.inner_iop_prover.verifier;
+ 				move |replay_channel: &mut ReplayChannel<B128>| {
+ 					// A faithful replay of the verifier's call sequence, which observes the
+ 					// statement before delegating.
+@@ -192,7 +237,8 @@
+ 			)
+ 			.entered();
+ 
+-			wrapped_channel.finish(rng)?;
++			eprintln!("T {} Spartan",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
++		wrapped_channel.finish(rng)?;
+ 		}
+ 
+ 		Ok(())
+@@ -226,7 +272,7 @@
+ 	fn serialize(&self, mut write_buf: impl BufMut) -> Result<(), SerializationError> {
+ 		const VERSION: u32 = 1;
+ 		VERSION.serialize(&mut write_buf)?;
+-		self.inner_iop_verifier
++		self.inner_iop_prover.verifier
+ 			.constraint_system()
+ 			.serialize(&mut write_buf)?;
+ 		self.basefold_compiler
+--- a/crates/transcript/src/transcript.rs
++++ b/crates/transcript/src/transcript.rs
+@@ -46,7 +46,8 @@
+ }
+ 
+ impl<Challenger_: Challenger> VerifierTranscript<Challenger_> {
+-	pub fn new(challenger: Challenger_, vec: Vec<u8>) -> Self {
++	pub fn opt_remaining(&self)->usize {self.combined.buffer.remaining()}
++    pub fn new(challenger: Challenger_, vec: Vec<u8>) -> Self {
+ 		Self::with_opts(challenger, vec, Options::default())
+ 	}
+ 
+--- a/crates/verifier/src/protocols/shift/wiring.rs
++++ b/crates/verifier/src/protocols/shift/wiring.rs
+@@ -19,6 +19,30 @@
+ /// The address bits below the word index: the operand column, then the inner and outer shift.
+ const LOG_TERM_BITS: usize = LOG_OPERANDS + 2 * LOG_SHIFT_COUNT;
+ 
++/// Each chunk holds exactly one high-address prefix.
++#[derive(Debug, Clone)]
++pub struct Pages {
++    width: usize,
++    pages: Vec<SparseBitVector>,
++}
++impl Pages {
++    pub fn log_len(&self) -> usize { self.width }
++    fn new(width: usize, parts: Vec<Vec<u64>>) -> Self {
++        assert_eq!(parts.len(), 1usize << width.saturating_sub(63));
++        Self { width, pages: parts.into_iter().map(|v| SparseBitVector::new(width.min(63),v)).collect() }
++    }
++    fn read<E: FieldOps>(&self, x: &[E], f: &impl Fn(&SparseBitVector,&[E])->E) -> E {
++        assert_eq!(self.width,x.len());
++        let (low,high)=x.split_at(self.width.min(63));
++        let mut layer: Vec<E> = self.pages.iter().map(|page| f(page,low)).collect();
++        for z in high {
++            layer = layer.chunks_exact(2).map(|p| extrapolate_line(p[0].clone(),p[1].clone(),z.clone())).collect();
++        }
++        assert_eq!(layer.len(),1);
++        layer.pop().unwrap()
++    }
++}
++
+ /// The wiring matrix as two bit vectors, one per committed segment, with the widths of the point
+ /// they are read at.
+ ///
+@@ -57,10 +81,10 @@
+ pub struct WiringInfo {
+ 	/// The terms whose word lies in the public segment.
+ 	#[getset(get = "pub")]
+-	public_segment: SparseBitVector,
++	public_segment: Pages,
+ 	/// The terms whose word lies in the hidden segment.
+ 	#[getset(get = "pub")]
+-	hidden_segment: SparseBitVector,
++	hidden_segment: Pages,
+ 	/// The word-index variables the public segment spans.
+ 	#[getset(get_copy = "pub")]
+ 	log_public_words: usize,
+@@ -78,9 +102,7 @@
+ 	///
+ 	/// # Panics
+ 	///
+-	/// Panics if the hidden address does not fit a `u64` index below `2^63`: that is,
+-	/// `LOG_OPERANDS + 18 + log_constraint_point + log_segment_words < 64`, or
+-	/// `log_constraint_point + log_segment_words ≤ 41`.
++	/// Panics if more than 73 address bits are needed.
+ 	pub fn new(cs: &ConstraintSystem, inout: InoutSegment) -> Self {
+ 		let log_public_words = cs.log_public_words(inout);
+ 		let log_segment_words = cs.log_segment_words(inout);
+@@ -88,14 +110,14 @@
+ 		let log_words = [log_public_words, log_segment_words];
+ 		let log_lens = log_words.map(|log_words| LOG_TERM_BITS + log_words + log_constraint_point);
+ 		assert!(
+-			log_lens[1] < u64::BITS as usize,
+-			"the wiring address needs {} bits; at most 63 fit",
++			log_lens.iter().all(|&w| w <= 73),
++			"the wiring address needs {} bits; at most 73 fit",
+ 			log_lens[1]
+ 		);
+ 
+ 		// Each operand term's segment and address, in the column order the reduction batches.
+ 		let n_public_words = cs.n_public_words(inout);
+-		let mut indices = [Vec::new(), Vec::new()];
++		let mut indices = log_lens.map(|w| vec![Vec::new(); 1usize << w.saturating_sub(63)]);
+ 		let mut push = |column: usize, constraint_index: usize, terms: &Operand| {
+ 			for term in terms {
+ 				let word = cs.word_offset(term.value_index);
+@@ -104,12 +126,12 @@
+ 				} else {
+ 					(1, word - n_public_words)
+ 				};
+-				let index = column as u64
+-					| (term.inner().index() as u64) << LOG_OPERANDS
+-					| (term.outer().index() as u64) << (LOG_OPERANDS + LOG_SHIFT_COUNT)
+-					| (word as u64) << LOG_TERM_BITS
+-					| (constraint_index as u64) << (LOG_TERM_BITS + log_words[segment]);
+-				indices[segment].push(index);
++				let index = column as u128
++					| (term.inner().index() as u128) << LOG_OPERANDS
++					| (term.outer().index() as u128) << (LOG_OPERANDS + LOG_SHIFT_COUNT)
++					| (word as u128) << LOG_TERM_BITS
++					| (constraint_index as u128) << (LOG_TERM_BITS + log_words[segment]);
++				indices[segment][(index >> 63) as usize].push((index & ((1u128 << 63)-1)) as u64);
+ 			}
+ 		};
+ 
+@@ -136,8 +158,8 @@
+ 		let [public, hidden] = indices;
+ 		let [public_log_len, hidden_log_len] = log_lens;
+ 		Self {
+-			public_segment: SparseBitVector::new(public_log_len, public),
+-			hidden_segment: SparseBitVector::new(hidden_log_len, hidden),
++			public_segment: Pages::new(public_log_len, public),
++			hidden_segment: Pages::new(hidden_log_len, hidden),
+ 			log_public_words,
+ 			log_segment_words,
+ 			log_constraint_point,
+@@ -153,8 +175,8 @@
+ 		let r_y_end = LOG_TERM_BITS + self.log_segment_words;
+ 		let point_pub = [&point_hid[..public_end], &point_hid[r_y_end..]].concat();
+ 		let public_eval =
+-			eq_ind_zero(&point_hid[public_end..r_y_end]) * eval(&self.public_segment, &point_pub);
+-		let hidden_eval = eval(&self.hidden_segment, point_hid);
++			eq_ind_zero(&point_hid[public_end..r_y_end]) * self.public_segment.read(&point_pub, &eval);
++		let hidden_eval = self.hidden_segment.read(point_hid, &eval);
+ 		extrapolate_line(public_eval, hidden_eval, r_segment.clone())
+ 	}
+ }
+@@ -312,8 +334,8 @@
+ 		let mut cs = empty_system(0, 2);
+ 		cs.and_constraints = vec![AndConstraint([vec![term, term], vec![term], vec![]])];
+ 		let wiring = WiringInfo::new(&cs, InoutSegment::Public);
+-		assert!(wiring.public_segment().indices().is_empty());
+-		assert_eq!(wiring.hidden_segment().indices().len(), 1);
++		assert!(wiring.public_segment().pages[0].indices().is_empty());
++		assert_eq!(wiring.hidden_segment().pages[0].indices().len(), 1);
+ 	}
+ 
+ 	/// A system of `2^log_constraints` empty ZERO constraints over `2^log_words` private words.
+@@ -336,8 +358,19 @@
+ 	}
+ 
+ 	#[test]
+-	#[should_panic(expected = "the wiring address needs 64 bits")]
+-	fn a_system_whose_address_does_not_fit_is_rejected() {
+-		let _ = WiringInfo::new(&empty_system(16, 26), InoutSegment::Public);
+-	}
+-}
++    fn high_bits_separate_identical_low_indices() {
++        use binius_field::Field;
++        let w = Pages::new(65,vec![vec![5],vec![5,5],vec![],vec![6]]);
++        for i in 0..4 {
++            for j in [5,6] {
++                let mut x=vec![B128::ZERO;65];
++                for b in 0..3 {if j & (1<<b)!=0 { x[b]=B128::ONE; }}
++                if i&1!=0 {x[63]=B128::ONE;}
++                if i&2!=0 {x[64]=B128::ONE;}
++                let expected=if (i,j)==(0,5)||(i,j)==(3,6) {B128::ONE} else {B128::ZERO};
++                assert_eq!(w.read(&x,&evaluate_sparse_b1_multilinear_native),expected);
++                assert_eq!(w.read(&x,&evaluate_sparse_b1_multilinear),expected);
++            }
++        }
++    }
++}
+--- a/crates/verifier/src/verify.rs
++++ b/crates/verifier/src/verify.rs
+@@ -34,7 +34,7 @@
+ 	ring_switch,
+ };
+ 
+-pub const SECURITY_BITS: usize = 96;
++pub const SECURITY_BITS: usize = 128;
+ 
+ /// IOP verifier for a particular constraint system.
+ ///
+@@ -200,7 +200,7 @@
+ 		// Reduce every constraint to one claim on the committed trace.
+ 		let cs = self.constraint_system();
+ 		// A single circuit has no instance coordinates, so `r_rho` is empty.
+-		let ReductionOutput {
++		eprintln!("T {} Vreduce",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());let ReductionOutput {
+ 			r_x,
+ 			z_challenge,
+ 			operand_claims,
+@@ -208,7 +208,7 @@
+ 		} = reduce_constraints(cs, 0, channel)?;
+ 
+ 		// Reduce the operand claims to one witness evaluation.
+-		let shift_output = {
++		eprintln!("T {} Vshift",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());let shift_output = {
+ 			let _guard = tracing::info_span!(
+ 				"[phase] Verify Shift Reduction",
+ 				phase = "verify_shift_reduction",
+@@ -229,7 +229,7 @@
+ 		} = &shift_output;
+ 
+ 		// Tie in the public values, then close the shift reduction against them.
+-		let wiring = {
++		eprintln!("T {} Vwiring",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());let wiring = {
+ 			let _guard = tracing::info_span!(
+ 				"[phase] Verify Public Input",
+ 				phase = "verify_public_input",
+@@ -251,7 +251,7 @@
+ 		};
+ 
+ 		// [phase] Ring-Switching + Verify PCS Opening
+-		let pcs_guard = tracing::info_span!(
++		eprintln!("T {} Vswitch",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());let pcs_guard = tracing::info_span!(
+ 			"[phase] Verify PCS Opening",
+ 			phase = "verify_pcs_opening",
+ 			perfetto_category = "phase"
+--- a/crates/verifier/src/zk_config.rs
++++ b/crates/verifier/src/zk_config.rs
+@@ -154,7 +154,10 @@
+ 	}
+ 
+ 	/// Returns a reference to the inner IOP verifier.
+-	pub const fn inner_iop_verifier(&self) -> &IOPVerifier {
++	pub fn into_inner_for_proving(self) -> IOPVerifier {self.inner_iop_verifier}
++
++    /// Public verifier view.
++    pub const fn inner_iop_verifier(&self) -> &IOPVerifier {
+ 		&self.inner_iop_verifier
+ 	}
+ 

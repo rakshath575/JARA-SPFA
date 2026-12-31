@@ -1,0 +1,22 @@
+# Only source, dependency pins, and documentation belong here.
+*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/Cargo.lock
+!/backend.patch
+!/build.sh
+!/jaraspfa.rs
+!/spill.c
+!/standard.c
+!/fixtures.py
+!/jsp.py
+!/jsp_public.py
+!/linear.py
+!/policy.py
+!/projection.py
+!/prover.py
+!/tests.py
+!/requirements.txt
+
+!/BINIUS-LICENSE.txt
